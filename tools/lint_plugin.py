@@ -403,7 +403,8 @@ def rule_ind008_super_calls(ctx: BundleContext) -> None:
 
 VALIDATE_RE = re.compile(r"^validate\w*ConfigUi$")
 ALERT_KEY = "showAlertText"
-READ_ONLY_CALLS = {"len", "bool", "str", "repr", "list", "sorted", "any"}
+READ_ONLY_CALLS = {"len", "bool", "str", "repr", "list", "sorted", "any", "indigo.server.log"}
+LOGGER_CALL_RE = re.compile(r"(?:^|\.)logger\.(?:debug|info|warning|warn|error|exception|critical|log)$")
 
 
 def _visible_dict(node: ast.AST) -> bool:
@@ -414,17 +415,48 @@ def _visible_dict(node: ast.AST) -> bool:
             and not node.args and not node.keywords)
 
 
-def _literal_loop_names(func: ast.AST) -> set:
-    """Names bound by `for x in <literal>`: their values, like any constant, are visible in func."""
-    names = set()
+def _is_read_only_call(call: ast.Call) -> bool:
+    name = dotted(call.func) or ""
+    return name in READ_ONLY_CALLS or bool(LOGGER_CALL_RE.search(name))
+
+
+def _is_literal(node: ast.AST) -> bool:
+    try:
+        ast.literal_eval(node)
+    except (ValueError, TypeError, SyntaxError):
+        return False
+    return True
+
+
+def _literal_loop_names(func: ast.AST, parents: dict) -> set:
+    """Names bound only by `for x in <literal>`: their values, like any constant, are visible in func.
+
+    The literal may be in the loop, or in a name that is assigned once and then only looped over.
+    """
+    stores: dict = {}  # name -> nodes that bind it
+    loads: dict = {}  # name -> nodes that read it
     for node in ast.walk(func):
-        if isinstance(node, ast.For):
-            try:
-                ast.literal_eval(node.iter)
-            except (ValueError, TypeError, SyntaxError):
-                continue
-            names.update(n.id for n in ast.walk(node.target) if isinstance(n, ast.Name))
-    return names
+        if isinstance(node, ast.arg):
+            stores.setdefault(node.arg, []).append(node)
+        elif isinstance(node, ast.Name):
+            uses = loads if isinstance(node.ctx, ast.Load) else stores
+            uses.setdefault(node.id, []).append(node)
+
+    def literal_name(name: str) -> bool:
+        bound = stores.get(name, [])
+        parent = parents.get(bound[0]) if len(bound) == 1 else None
+        assigned = isinstance(parent, ast.AnnAssign) or (isinstance(parent, ast.Assign) and parent.targets == bound)
+        if not assigned or parent.value is None or not _is_literal(parent.value):
+            return False
+        # Any other use (names.append(x), an alias) might add a value that is not in the literal.
+        return all(isinstance(parents[n], ast.For) and parents[n].iter is n for n in loads.get(name, []))
+
+    visible = set()  # ids of the target nodes of loops over a literal
+    for node in ast.walk(func):
+        if isinstance(node, ast.For) and (_is_literal(node.iter) or (isinstance(node.iter, ast.Name)
+                                                                     and literal_name(node.iter.id))):
+            visible.update(id(n) for n in ast.walk(node.target))
+    return {name for name, bound in stores.items() if all(id(n) in visible for n in bound)}
 
 
 def _cannot_add_unseen_key(name: ast.Name, parents: dict, loop_names: set) -> bool:
@@ -437,7 +469,7 @@ def _cannot_add_unseen_key(name: ast.Name, parents: dict, loop_names: set) -> bo
         return parent.value is node and (isinstance(key, ast.Constant)
                                          or (isinstance(key, ast.Name) and key.id in loop_names))
     if isinstance(parent, ast.Call):
-        return node in parent.args and dotted(parent.func) in READ_ONLY_CALLS
+        return node in parent.args and _is_read_only_call(parent)
     if isinstance(parent, (ast.If, ast.While, ast.IfExp)):
         return parent.test is node
     if isinstance(parent, ast.UnaryOp):
@@ -455,7 +487,7 @@ def _built_here(func: ast.AST, value: ast.AST) -> bool:
     if not isinstance(value, ast.Name):
         return _visible_dict(value)
     parents = {child: node for node in ast.walk(func) for child in ast.iter_child_nodes(node)}
-    loop_names = _literal_loop_names(func)
+    loop_names = _literal_loop_names(func, parents)
     sources = []
     for node in ast.walk(func):
         if not (isinstance(node, ast.Name) and node.id == value.id):
@@ -476,13 +508,15 @@ def rule_ind015_validation_alert(ctx: BundleContext, mod: Module) -> None:
     """A validate*ConfigUi method that returns an errors dict and never sets showAlertText.
 
     Without it the only signals are a red field and a tooltip on hover (validation.md): colour,
-    plus text that a keyboard or VoiceOver user may never reach.
+    plus text that a keyboard or VoiceOver user may never reach. A method whose errors dict may hold
+    keys the lint cannot see is recorded as a skip, unless another return in it is flagged.
     """
     for func in ast.walk(mod.tree):
         if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)) or not VALIDATE_RE.match(func.name):
             continue
         if any(isinstance(n, ast.Constant) and n.value == ALERT_KEY for n in ast.walk(func)):
             continue
+        unseen = False
         for ret in ast.walk(func):
             if not (isinstance(ret, ast.Return) and isinstance(ret.value, ast.Tuple) and len(ret.value.elts) == 3):
                 continue
@@ -494,6 +528,11 @@ def rule_ind015_validation_alert(ctx: BundleContext, mod: Module) -> None:
                         f"{func.name} returns validation errors without '{ALERT_KEY}'; Indigo then marks the "
                         "field only by turning it red and adding a hover tooltip")
                 break
+            unseen = unseen or not isinstance(third, ast.Constant)  # None holds no errors
+        else:
+            if unseen:
+                ctx.skip(f"IND015 for {func.name} in {mod.path.name} line {func.lineno} "
+                         "(errors dict may get keys the lint cannot see)")
 
 
 MODULE_RULES = [rule_ind001_file_name, rule_ind002_time_sleep, rule_ind003_positional_args,
@@ -851,6 +890,31 @@ def colour_phrases(text: str):
 VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
 INTERACTIVE_TAGS = {"a", "button", "input", "select", "textarea", "summary", "details", "label", "option",
                     "area", "iframe", "video", "audio"}
+# Elements whose end tag HTML lets an author leave out: tag -> (start tags that end it, container tags).
+# Its own end tag, or the end of a container it is in, ends it too. Inside a nested container
+# (a list in a list item) none of these reach it.
+_LISTS = {"ul", "ol", "menu"}
+_ROW_GROUPS = {"tbody", "thead", "tfoot"}
+_P_ENDERS = {"address", "article", "aside", "blockquote", "details", "div", "dl", "fieldset", "figure", "footer",
+             "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "main", "nav", "ol", "p", "pre",
+             "section", "table", "ul"}
+IMPLIED_END = {
+    "li": ({"li"}, _LISTS),
+    "dt": ({"dt", "dd"}, {"dl"}),
+    "dd": ({"dt", "dd"}, {"dl"}),
+    "tr": ({"tr"} | _ROW_GROUPS, {"table"}),
+    "td": ({"td", "th", "tr"} | _ROW_GROUPS, {"table"}),
+    "th": ({"td", "th", "tr"} | _ROW_GROUPS, {"table"}),
+    "p": (_P_ENDERS, set()),
+}
+# End tags that also end an element, beyond its own and its container's.
+IMPLIED_BY_END = {
+    "tr": _ROW_GROUPS,
+    "td": {"tr"} | _ROW_GROUPS,
+    "th": {"tr"} | _ROW_GROUPS,
+    "p": (_P_ENDERS - {"hr", "p"}) | {"li", "dd", "td", "th", "body"},
+}
+TEMPLATE_LOGIC_RE = re.compile(r"\{%|<%")
 
 
 def _child_text(el: ET.Element, tag: str) -> str:
@@ -923,6 +987,12 @@ class _A11yHtml(HTMLParser):
         self.label_unknown = False  # some <label> has a target that only the template knows
         self.unsure: dict = {}  # rule -> lines where template syntax decides the answer
 
+    def _end_click(self, index: int, implied: bool) -> None:
+        entry = self.open_clicks.pop(index)
+        if implied and entry["logic"]:
+            entry["unsure"] = True  # the tags either side of an {% else %} are alternatives
+        self._click_finding(entry)
+
     def _click_finding(self, entry: dict) -> None:
         if not entry["reachable"]:
             tag = entry["tag"]
@@ -961,6 +1031,10 @@ class _A11yHtml(HTMLParser):
             if not closed:
                 self.skip_depth += 1
             return
+        for i in range(len(self.open_clicks) - 1, -1, -1):
+            entry = self.open_clicks[i]
+            if not entry["nested"] and tag in IMPLIED_END.get(entry["tag"], ((), ()))[0]:
+                self._end_click(i, implied=True)
         if tag == "html" and not self.seen_html:
             self.seen_html = True
             if not a.get("lang", "").strip() and not a.get("xml:lang", "").strip():
@@ -1021,9 +1095,12 @@ class _A11yHtml(HTMLParser):
         opens = not closed and tag not in VOID_TAGS
         if opens:
             for entry in self.open_clicks:
-                entry["depth"] += entry["tag"] == tag
+                entry["nested"] += tag in entry["scope"]
         if "onclick" in a and not native and not (role and "tabindex" in a):
-            entry = {"tag": tag, "line": line, "reachable": False, "depth": 1, "unsure": any_attr}
+            # scope: tags that, opened inside this one, hide its end tag until they close.
+            scope = IMPLIED_END[tag][1] if tag in IMPLIED_END else {tag}
+            entry = {"tag": tag, "line": line, "reachable": False, "scope": scope, "nested": 0,
+                     "logic": False, "unsure": any_attr}
             if opens:
                 self.open_clicks.append(entry)
             else:
@@ -1036,10 +1113,13 @@ class _A11yHtml(HTMLParser):
         if tag == "label":
             self.label_depth = max(0, self.label_depth - 1)
         for i in range(len(self.open_clicks) - 1, -1, -1):
-            if self.open_clicks[i]["tag"] == tag:
-                self.open_clicks[i]["depth"] -= 1
-                if not self.open_clicks[i]["depth"]:
-                    self._click_finding(self.open_clicks.pop(i))
+            entry = self.open_clicks[i]
+            if entry["nested"]:
+                entry["nested"] -= tag in entry["scope"]
+            elif tag == entry["tag"]:
+                self._end_click(i, implied=False)
+            elif tag in entry["scope"] or tag in IMPLIED_BY_END.get(entry["tag"], ()):
+                self._end_click(i, implied=True)
         for i in range(len(self.open_named) - 1, -1, -1):
             if self.open_named[i]["tag"] == tag:
                 entry = self.open_named.pop(i)
@@ -1057,6 +1137,9 @@ class _A11yHtml(HTMLParser):
             return
         for entry in self.open_named:
             entry["text"].append(data)
+        if TEMPLATE_LOGIC_RE.search(data):
+            for entry in self.open_clicks:
+                entry["logic"] = True
         if TEMPLATE_MARKUP_RE.search(data):
             for entry in self.open_clicks:  # the template may put a link or button in here
                 entry["unsure"] = True

@@ -90,9 +90,10 @@ Lint rule IND015. From `reference/canonical/plugin-dev/reference/xml/configui/va
   ```
 
 - **Detect**: a `validate…ConfigUi` method that returns a three-item tuple and never sets
-  `showAlertText`. The lint judges only an errors dict whose every key it can see. One that comes
-  from a helper, is passed to one, or is filled by a method call (`errors.update(…)`) or a key
-  held in a variable is not checked, so read the code that fills it.
+  `showAlertText`. The lint judges only an errors dict whose every key it can see. It cannot see
+  them all when the dict comes from a helper, is passed to one, or is filled by a method call
+  (`errors.update(…)`) or by a key held in a variable, other than the variable of a loop over
+  literal values. It lists those methods under "checks skipped": read the code that fills the dict.
 
 ---
 
@@ -102,8 +103,8 @@ These apply to every `.html` or `.htm` file in the bundle outside `Contents/Pack
 `Resources/static/`, Jinja2 templates under `Resources/templates/`, and help pages. Users open them
 on phones and tablets as often as on a Mac.
 
-In a template, the lint still checks a tag that contains template syntax (`{{`, `{%`): an
-`<img src="{{ url }}">` has no `alt` whatever the URL is. Where the template could supply what looks
+In a template, the lint still checks a tag that contains template syntax (`{{`, `{%`, `<%`,
+`${`): an `<img src="{{ url }}">` has no `alt` whatever the URL is. Where the template could supply what looks
 missing (`<img {{ attrs }}>`), it reports the rule and line under "checks skipped" instead. Check those
 by hand.
 
@@ -141,8 +142,8 @@ Lint rule IND018.
   system language.
 - **Cause**: `<html>` has no `lang` attribute.
 - **Fix**: `<html lang="en">`, or the page's actual language.
-- **Detect**: the first `<html>` tag has no `lang`. Template fragments with no `<html>` tag are
-  skipped.
+- **Detect**: the first `<html>` tag has no `lang`. The rule does not apply
+  to a template fragment with no `<html>` tag, so nothing is reported for one.
 
 ### A viewport that blocks zoom
 

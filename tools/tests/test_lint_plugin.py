@@ -425,14 +425,23 @@ class RuleTests(unittest.TestCase):
             "        return False, valuesDict, errors\n"
             "    def validatePrefsConfigUi(self, valuesDict):\n"
             "        return False, valuesDict, self._errors(valuesDict)\n")
-        self.assertNotIn("IND015", rules(lint(make_bundle(self.tmp, code))))
+        ctx = lint(make_bundle(self.tmp, code))
+        self.assertNotIn("IND015", rules(ctx))
+        self.assertEqual([s.split()[2] for s in ctx.skipped if s.startswith("IND015")],
+                         ["validateActionConfigUi", "validateEventConfigUi", "validatePrefsConfigUi"])
 
     def ind015(self, *body):
         """Rules fired by a validatePrefsConfigUi with these body lines."""
+        return rules(self.ind015_ctx(*body))
+
+    def ind015_ctx(self, *body):
         n = self._n15 = getattr(self, "_n15", 0) + 1
         code = plugin_with("    def validatePrefsConfigUi(self, valuesDict):\n"
                            + "".join(f"        {line}\n" for line in body))
-        return rules(lint(make_bundle(self.tmp, code, name=f"V{n}.indigoPlugin")))
+        return lint(make_bundle(self.tmp, code, name=f"V{n}.indigoPlugin"))
+
+    def ind015_skips(self, ctx):
+        return [s for s in ctx.skipped if s.startswith("IND015")]
 
     def test_ind015_dict_that_may_hold_a_key_the_lint_cannot_see(self):
         new, ret = "errors = indigo.Dict()", "return False, valuesDict, errors"
@@ -452,8 +461,41 @@ class RuleTests(unittest.TestCase):
                      ("errors = {'port': 'x', **base}", ret),
                      ("errors = {ALERTS.key: 'x'}", ret),
                      ("return False, valuesDict, {ALERTS.key: 'x'}",),
-                     ("return False, valuesDict, indigo.Dict(base)",)):
-            self.assertEqual(self.ind015(*body), [], body)
+                     ("return False, valuesDict, indigo.Dict(base)",),
+                     (new, "field, label = FIELDS.get(1)", "errors[field] = label", ret),
+                     (new, "self.notlogger.debug(errors)", ret),
+                     (new, "indigo.server.savePluginPrefs(errors)", ret),
+                     # a loop variable that is also bound some other way
+                     (new, "for k in ('port',):", "    errors[k] = 'x'", "k = self.ALERT", "errors[k] = 'x'", ret),
+                     (new, "for k in ('port',):", "    errors[k] = 'x'", "for k in self.keys:", "    errors[k] = 'x'",
+                      ret),
+                     (new, "for valuesDict in ('port',):", "    errors[valuesDict] = 'x'", ret),
+                     # a named list that may hold more than its literal
+                     (new, "keys = self.keys", "for k in keys:", "    errors[k] = 'x'", ret),
+                     (new, "keys = ['a']", "keys = self.keys", "for k in keys:", "    errors[k] = 'x'", ret),
+                     (new, "keys: list = ['a']", "keys = self.keys", "for k in keys:", "    errors[k] = 'x'", ret),
+                     (new, "keys = ['a']", "keys += self.keys", "for k in keys:", "    errors[k] = 'x'", ret),
+                     (new, "keys = ['a']", "keys.append(self.ALERT)", "for k in keys:", "    errors[k] = 'x'", ret),
+                     (new, "keys = other = ['a']", "for k in keys:", "    errors[k] = 'x'", ret),
+                     (new, "for k in valuesDict:", "    errors[k] = 'x'", ret)):
+            ctx = self.ind015_ctx(*body)
+            self.assertEqual(rules(ctx), [], body)
+            self.assertEqual(self.ind015_skips(ctx), ["IND015 for validatePrefsConfigUi in plugin.py line 4 "
+                                                      "(errors dict may get keys the lint cannot see)"], body)
+
+    def test_ind015_skip_only_when_an_error_return_was_left_unjudged(self):
+        helper = "errors = self._check(valuesDict)"
+        for body in (("errors = indigo.Dict()", "errors['port'] = 'x'", "return False, valuesDict, errors"),
+                     (helper, "errors['showAlertText'] = 'x'", "return False, valuesDict, errors"),
+                     (helper, "return True, valuesDict, errors"),
+                     ("return False, valuesDict, None",),
+                     ("return False, valuesDict",),
+                     # flagged anyway, whichever return comes first
+                     (helper, "if errors:", "    return False, valuesDict, errors",
+                      "return False, valuesDict, {'a': 'x'}"),
+                     (helper, "if not errors:", "    return False, valuesDict, {'a': 'x'}",
+                      "return False, valuesDict, errors")):
+            self.assertEqual(self.ind015_skips(self.ind015_ctx(*body)), [], body)
 
     def test_ind015_reading_the_dict_is_still_judged(self):
         new, ret = "errors = indigo.Dict()", "return False, valuesDict, errors"
@@ -467,6 +509,13 @@ class RuleTests(unittest.TestCase):
                      (new, "for k in errors:", "    pass", ret),
                      (new, "while errors:", "    " + ret),
                      (new, "for k in ('host', 'port'):", "    errors[k] = 'x'", ret),
+                     (new, "for k in ('a',):", "    errors[k] = 'x'", "for k in ('b',):", "    errors[k] = 'x'", ret),
+                     (new, "keys = ['host', 'port']", "for k in keys:", "    errors[k] = 'x'", ret),
+                     (new, "keys: tuple = ('host',)", "for k in keys:", "    errors[k] = 'x'", ret),
+                     (new, "rows = [('a', 'A')]", "for k, v in rows:", "    errors[k] = v", ret),
+                     (new, "self.logger.debug(errors)", ret),
+                     (new, "logger.warning('bad: %s', errors)", ret),
+                     (new, "indigo.server.log(errors)", ret),
                      ("errors: dict = {'port': 'x'}", ret),
                      (new, "return (len(errors) == 0, valuesDict, errors)")):
             self.assertEqual(self.ind015(*body), ["IND015"], body)
@@ -551,6 +600,44 @@ class RuleTests(unittest.TestCase):
                         '<div onclick="g()">y</div>',
                         '<div onclick="go()"><div onclick="f()"><div>x</div><button>Go</button></div></div>',
                         "IND020")
+
+    def test_ind020_other_tags_and_nested_clickables_close(self):
+        link = '<a href="/x">Go</a>'
+        self.assertEqual(rules(self.html_lint(f'<div onclick="f()"><span>x</span></div>{link}')), ["IND020"])
+        self.assertEqual(rules(self.html_lint(f'<div onclick="f()"><div onclick="g()">x</div></div>{link}')),
+                         ["IND020", "IND020"])
+        # Its own end tag closes it for certain, whatever template logic is inside.
+        self.assertEqual(rules(self.html_lint(f'<div onclick="f()">{{% if a %}}x{{% endif %}}</div>{link}')), ["IND020"])
+
+    def test_ind020_implied_end_tags(self):
+        link = '<a href="/x">Go</a>'
+        for body in (f'<ul><li onclick="f()">A<li>B</li></ul>{link}',
+                     f'<ul><li onclick="f()">A<li>{link}</ul>',
+                     f'<ul><li onclick="f()">A</ul>{link}',
+                     f'<ul><li onclick="f()">A<ul><li>x<li>y</ul></li><li>{link}</li></ul>',
+                     f'<dl><dt onclick="f()">A<dd>{link}</dl>',
+                     f'<dl><dd onclick="f()">A</dl>{link}',
+                     f'<table><tr onclick="f()"><td>A<tr><td>{link}</table>',
+                     f'<table><tbody><tr onclick="f()"><td>A</tbody></table>{link}',
+                     f'<table><tr><td onclick="f()">A<td>{link}</table>',
+                     f'<table><tr><th onclick="f()">A</tr></table>{link}',
+                     f'<p onclick="f()">A<p>{link}',
+                     f'<div><p onclick="f()">A</div>{link}'):
+            self.assertEqual(rules(self.html_lint(body)), ["IND020"], body)
+        for body in (f'<ul><li onclick="f()">A {link}<li>B</ul>',
+                     f'<ul><li onclick="f()">A<ul><li>x<li>y</ul>{link}</ul>',
+                     f'<ul><li onclick="f()">A<ul><li>x</li></ul>{link}</li></ul>',
+                     f'<table><tr onclick="f()"><td>A<td>{link}</table>',
+                     f'<table><tr><td onclick="f()"><table><tr><td>x</td></tr></table>{link}</td></tr></table>',
+                     f'<p onclick="f()">A <b>x</b> {link}'):
+            self.assertEqual(rules(self.html_lint(body)), [], body)
+
+    def test_ind020_alternative_tags_in_a_template_are_a_recorded_skip(self):
+        ctx = self.html_lint('{% if a %}<li onclick="f()">{% else %}<li onclick="g()">{% endif %}'
+                             '<a href="/x">Go</a></li>')
+        self.assertEqual(rules(ctx), [])
+        self.assertIn("IND020 for Contents/Resources/templates/t.html line 1 (depends on template syntax)",
+                      ctx.skipped)
 
     def test_hidden_attribute(self):
         self.html_check('<input type="file">', '<input type="file" hidden>', "IND017")

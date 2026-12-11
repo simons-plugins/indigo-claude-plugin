@@ -75,8 +75,8 @@ usage problem or no bundle found. Only 2 means the lint did not run.
 
 IND012 to IND020 are accessibility checks (`docs/plugin-dev/accessibility.md`). They are all
 warnings. The HTML rules read every `.html` and `.htm` file in the bundle outside
-`Contents/Packages`. Where template syntax decides the answer, the rule and line are listed under
-"checks skipped": check those by hand.
+`Contents/Packages`. Where template syntax decides the answer, or IND015 cannot see every key of an
+errors dict, the rule and line are listed under "checks skipped": check those by hand.
 
 How to read the result:
 
