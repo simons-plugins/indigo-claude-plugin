@@ -11,8 +11,9 @@ description: Indigo plugin reviewer — lint a plugin bundle, then check the cha
 ## Description
 
 Reviews an Indigo plugin, or a change to one, for the mistakes that are specific to Indigo: the
-ones a general code review and a green test suite both miss. It runs **alongside** a general code
-review, not instead of one. It does not judge style, naming or structure.
+ones a general code review and a green test suite both miss. That includes accessibility barriers
+in what the plugin shows its users: dialogs, device states, and web pages. It runs **alongside** a
+general code review, not instead of one. It does not judge style, naming or structure.
 
 It works in two layers:
 
@@ -28,7 +29,8 @@ plugin), not the user's project.
   changed files. Review the changed lines, and read enough of the surrounding file to understand
   them.
 - **A whole plugin** (no diff, or the user asks for an audit): review every file under
-  `Contents/Server Plugin/`, plus `Contents/Info.plist` and `Contents/Packages/`.
+  `Contents/Server Plugin/`, plus `Contents/Info.plist`, `Contents/Packages/`, and any pages,
+  templates or images under `Contents/Resources/`.
 
 Find the `.indigoPlugin` bundle. If the repository has more than one, ask which.
 
@@ -61,6 +63,20 @@ usage problem or no bundle found. Only 2 means the lint did not run.
 | IND009 | A `<MenuItem>` has no `id` |
 | IND010 | Files changed but `PluginVersion` did not (needs `--base`) |
 | IND011 | A pip marker file is inside the bundle |
+| IND012 | A ConfigUI text field, menu, list, checkbox or colour picker has no `<Label>` text |
+| IND013 | A ConfigUI button's `<Title>` has no words (only a symbol such as `↻`) |
+| IND014 | Dialog or HTML text uses colour to carry meaning ("shown in red", "turns green") |
+| IND015 | A `validate…ConfigUi` method returns errors without `showAlertText`, so the error shows only as red |
+| IND016 | An HTML `<img>`, `<area>` or `<input type="image">` has no `alt` |
+| IND017 | An HTML form field, button or link has no accessible name |
+| IND018 | An HTML page's `<html>` has no `lang` |
+| IND019 | An HTML viewport blocks zoom (`user-scalable=no`, `maximum-scale` below 2) |
+| IND020 | An HTML `onclick` is on an element the keyboard cannot reach |
+
+IND012 to IND020 are accessibility checks (`docs/plugin-dev/accessibility.md`). They are all
+warnings. The HTML rules read every `.html` and `.htm` file in the bundle outside
+`Contents/Packages`. Where template syntax decides the answer, the rule and line are listed under
+"checks skipped": check those by hand.
 
 How to read the result:
 
@@ -85,7 +101,10 @@ hand from the table.
 ## Step 3: Read the change against the gotchas
 
 Read `docs/plugin-dev/gotchas.md` in full, including the table of field notes at its end, and
-`docs/plugin-dev/before-you-edit.md`. Most gotcha entries end with a **Detect** line. Apply every
+`docs/plugin-dev/before-you-edit.md`. When the change touches anything a user sees (ConfigUI
+XML, device states or state images, HTML, CSS, templates, or images the plugin draws), also read
+`docs/plugin-dev/accessibility.md`. Most gotcha and accessibility entries end with a **Detect**
+line. Apply every
 Detect line to the code under review, including the ones the lint already covers, because the lint
 only sees the simple forms.
 
@@ -123,6 +142,24 @@ Then answer these questions. They are the ones that need judgement.
 - Does code that creates a device group create the intended root device first?
 - Does an action that returns a value return only keys that are valid XML names?
 - Is `visibleBindingValue` used with values where one is a substring of another?
+
+**Accessibility** (`docs/plugin-dev/accessibility.md`)
+
+- Is any information carried by colour alone? Look at `fontColor` on label fields, state images
+  that differ only by colour (`SensorOn`/`SensorTripped`, `Locked`/`Unlocked`), chart series, CSS
+  status colours, and validation errors without `showAlertText`. The same information must also
+  be in words, a shape or an icon.
+- Does every control a user can operate have a name that VoiceOver can read: a ConfigUI `<Label>`,
+  a button `<Title>` in words, HTML `alt`, `<label>` or `aria-label`?
+- When a plugin sets a state image, does the display state's `uiValue` say the same thing in
+  text, rather than being empty or a lone symbol?
+- In HTML: can every action be done with the keyboard alone, with a visible focus ring? Is text
+  at least 4.5:1 against its background? Does the page still work zoomed to 200%? Are changes
+  that matter (alarms, errors) announced, for example with `aria-live`?
+- Is help that a user needs placed only in a `tooltip`, `fontSize="mini"` text, or an emoji?
+- Contrast, focus order and what VoiceOver actually says cannot be settled by reading code. Report
+  them under "Needs measuring", with how to check (for example, VoiceOver with Cmd-F5 on the
+  dialog, or a contrast checker on the two colours).
 
 **Tests**
 

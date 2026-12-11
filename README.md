@@ -7,7 +7,7 @@ Claude Code plugin for [Indigo](https://www.indigodomo.com) home automation deve
 | Command | Description |
 |---------|-------------|
 | `/indigo:dev` | Plugin development — SDK docs, examples, lifecycle, IOM reference |
-| `/indigo:review` | Plugin review — lint a bundle, then check the change against the known Indigo traps |
+| `/indigo:review` | Plugin review — lint a bundle, then check the change against the known Indigo traps and accessibility barriers |
 | `/indigo:api` | API integration — WebSocket and HTTP APIs for client apps |
 | `/indigo:control-pages` | Control page builder — guided XML generation with wireframes |
 | `/indigo:html-pages` | HTML dashboard builder — self-contained pages with live device controls |

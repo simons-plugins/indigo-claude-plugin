@@ -4,7 +4,8 @@ description: >-
   This skill should be used when the user asks to "review my Indigo plugin",
   "review this Indigo plugin change", "review this Indigo plugin PR", "audit an Indigo
   plugin", "check my Indigo plugin before release", "lint my Indigo plugin", "is this
-  Indigo plugin safe to ship", or asks for a code review of files inside an .indigoPlugin bundle. Runs a
+  Indigo plugin safe to ship", "check my Indigo plugin for accessibility", or asks for
+  a code review of files inside an .indigoPlugin bundle. Runs a
   deterministic lint of the bundle, then checks the change against the known
   Indigo-specific traps that general code review and passing tests miss.
 ---
@@ -34,8 +35,9 @@ relative to `${CLAUDE_PLUGIN_ROOT}`.
 
 2. **Judgement.** Read `docs/plugin-dev/gotchas.md` in full and apply each entry's **Detect** line
    to the code under review. Then work through the questions in `commands/review.md` step 3:
-   failures that look like real answers, state writes, XML and code agreement, the strictness of
-   the test fakes, and release housekeeping.
+   failures that look like real answers, state writes, XML and code agreement, accessibility,
+   the strictness of the test fakes, and release housekeeping. For changes to anything a user
+   sees, also apply the Detect lines in `docs/plugin-dev/accessibility.md`.
 
 ## Rules for findings
 
@@ -51,6 +53,7 @@ relative to `${CLAUDE_PLUGIN_ROOT}`.
 |------|------|
 | Full review procedure and report format | `commands/review.md` |
 | The traps, each with a Detect line | `docs/plugin-dev/gotchas.md` |
+| Accessibility barriers (labels, colour-only meaning, HTML) | `docs/plugin-dev/accessibility.md` |
 | Short checklist version | `docs/plugin-dev/tasks.md` → "Review a change" |
 | Strict fakes and failure-path tests | `docs/plugin-dev/patterns/testing.md` |
 | Lint script | `tools/lint_plugin.py` (`--help` lists the rules) |

@@ -379,6 +379,8 @@ These are covered in full elsewhere. One line each, so this page works as a comp
 | ConfigUI value callbacks run on every dialog open and override `defaultValue` | [`concepts/plugin-lifecycle.md`](concepts/plugin-lifecycle.md) |
 | `super()` rules for lifecycle and device callbacks | [`concepts/plugin-lifecycle.md`](concepts/plugin-lifecycle.md) |
 | `time.sleep` in the concurrent thread blocks shutdown | [`concepts/plugin-lifecycle.md`](concepts/plugin-lifecycle.md) |
+| Validation errors without `showAlertText` show only as a red field and a hover tooltip | [`accessibility.md`](accessibility.md) |
+| Controls with no label, colour-only meaning, and HTML pages a screen reader cannot use | [`accessibility.md`](accessibility.md) |
 
 ## Adding an entry
 

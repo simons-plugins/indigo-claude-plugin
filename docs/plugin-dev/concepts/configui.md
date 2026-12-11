@@ -33,8 +33,10 @@ beside the control. Keep that short too (see the next section):
 </Field>
 ```
 
-Grey step headings (`type="label"` with `fontColor="darkgray"`, e.g. "1 · Pick a device") also
-group a long dialog without widening the label column.
+Numbered step headings in `type="label"` fields (e.g. "1 · Pick a device") also group a long dialog
+without widening the label column. Leave their text, and help text, in the default colour: grey is
+harder to read for users with low vision (see
+[Text that only some users can reach](../accessibility.md#text-that-only-some-users-can-reach)).
 
 ## Description text: one line on a checkbox, nothing on a text field
 
@@ -64,8 +66,7 @@ instead of the left edge of the dialog:
     <Label>Legacy tools:</Label>
     <Description>Also register the tools Indigo 2026.1 provides itself</Description>
 </Field>
-<Field id="legacyToolsHelp" type="label" fontSize="small" fontColor="darkgray"
-       alignWithControl="true">
+<Field id="legacyToolsHelp" type="label" fontSize="small" alignWithControl="true">
     <Label>Needed to reach objects without Remote Display. Takes effect after the plugin restarts.</Label>
 </Field>
 ```

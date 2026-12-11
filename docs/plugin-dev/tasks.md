@@ -78,7 +78,10 @@ Then read the diff against the **Detect** line of each `gotchas.md` entry, and c
    handled apart from other lookup failures; skipped work is logged or reported to the caller.
 5. **Tests.** Fakes are strict; the failure paths are tested; no test blesses a silent empty
    result.
-6. **Release housekeeping.** Version bumped if the repo requires it; no pip marker file and no
+6. **Accessibility.** Every control has a label or a title in words; no meaning is carried by
+   colour alone (including validation errors, which need `showAlertText`); HTML pages have `alt`
+   text, named controls, `lang`, zoom allowed and keyboard access. See `accessibility.md`.
+7. **Release housekeeping.** Version bumped if the repo requires it; no pip marker file and no
    pip-installed packages committed under `Contents/Packages` (a deliberately hand-bundled
    pure-Python package is the exception).
 

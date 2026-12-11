@@ -299,6 +299,393 @@ class RuleTests(unittest.TestCase):
         (good / "Contents" / "Packages").mkdir()
         self.assertNotIn("IND011", rules(lint(good)))
 
+    # Accessibility: IND012-IND020
+
+    def html_check(self, bad, good, rule, rel="Resources/static/page.html"):
+        def build(name, text):
+            bundle = make_bundle(self.tmp, name=name)
+            target = bundle / "Contents" / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text)
+            return lint(bundle)
+        n = self._html_n = getattr(self, "_html_n", 0) + 1
+        b, g = build(f"HB{n}.indigoPlugin", bad), build(f"HG{n}.indigoPlugin", good)
+        # Exactly one finding per bad fixture, so no branch can hide behind another's finding.
+        self.assertEqual(rules(b), [rule], [f.as_text() for f in b.findings])
+        self.assertEqual(rules(g), [], [f.as_text() for f in g.findings])
+        return b, g
+
+    def html_lint(self, body, rel="Resources/templates/t.html"):
+        """Lint a bundle whose one HTML file is `body`; pass whole-page text to include <html>."""
+        n = self._html_n = getattr(self, "_html_n", 0) + 1
+        bundle = make_bundle(self.tmp, name=f"H{n}.indigoPlugin")
+        target = bundle / "Contents" / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(body)
+        return lint(bundle)
+
+    def test_ind012(self):
+        bad = '<PluginConfig><Field id="port" type="textfield"><Label/></Field></PluginConfig>'
+        good = '<PluginConfig><Field id="port" type="textfield"><Label>Port:</Label></Field></PluginConfig>'
+        b, _ = self.check(PLUGIN_OK, PLUGIN_OK, "IND012", {"PluginConfig.xml": bad}, {"PluginConfig.xml": good})
+        self.assertTrue(all(f.severity == "warning" for f in b.findings))
+
+    def test_ind012_punctuation_label_hidden_and_checkbox_description(self):
+        bad = '<PluginConfig><Field id="m" type="menu"><Label>:</Label></Field></PluginConfig>'
+        self.assertIn("IND012", rules(lint(make_bundle(self.tmp, files={"PluginConfig.xml": bad}))))
+        good = ('<PluginConfig>\n'
+                '<Field id="a" type="textfield" hidden="true"><Label/></Field>\n'
+                '<Field id="b" type="textfield" hidden="yes"/>\n'
+                '<Field id="c" type="checkbox"><Label/><Description>Enable debug logging</Description></Field>\n'
+                '<Field id="d" type="label"><Label>Heading</Label></Field>\n'
+                '<Field id="e" type="separator"/>\n'
+                '</PluginConfig>')
+        self.assertEqual(rules(lint(make_bundle(self.tmp, files={"PluginConfig.xml": good}, name="G.indigoPlugin"))), [])
+
+    def test_ind012_description_counts_only_on_a_checkbox(self):
+        for i, field in enumerate(('<Field id="a" type="checkbox"/>',
+                                   '<Field id="a" type="textfield"><Description>Port</Description></Field>')):
+            xml = f"<PluginConfig>{field}</PluginConfig>"
+            ctx = lint(make_bundle(self.tmp, files={"PluginConfig.xml": xml}, name=f"C{i}.indigoPlugin"))
+            self.assertEqual(rules(ctx), ["IND012"], field)
+
+    def test_ind012_line_points_at_field(self):
+        xml = ('<PluginConfig>\n<!-- <Field id="old" type="textfield"/> -->\n'
+               '<Field id="ok" type="textfield"><Label>A:</Label></Field>\n'
+               '<Field id="bad" type="list"/>\n</PluginConfig>')
+        ctx = lint(make_bundle(self.tmp, files={"PluginConfig.xml": xml}))
+        self.assertEqual([(f.rule, f.line) for f in ctx.findings], [("IND012", 4)])
+
+    def test_ind013(self):
+        bad = '<PluginConfig><Field id="r" type="button"><Title>↻</Title><CallbackMethod>x</CallbackMethod></Field></PluginConfig>'
+        good = '<PluginConfig><Field id="r" type="button"><Title>Refresh</Title><CallbackMethod>x</CallbackMethod></Field></PluginConfig>'
+        plugin = plugin_with("    def x(self, valuesDict, typeId):\n        return valuesDict\n")
+        self.check(plugin, plugin, "IND013", {"PluginConfig.xml": bad}, {"PluginConfig.xml": good})
+
+    def test_ind014_dialog_text(self):
+        bad = ('<PluginConfig>\n<Field id="h" type="label">\n'
+               '<Label>Fields shown in red are required.</Label></Field></PluginConfig>')
+        good = '<PluginConfig><Field id="h" type="label"><Label>Fields marked Required must be set.</Label></Field></PluginConfig>'
+        b, _ = self.check(PLUGIN_OK, PLUGIN_OK, "IND014", {"PluginConfig.xml": bad}, {"PluginConfig.xml": good})
+        self.assertEqual([f.line for f in b.findings if f.rule == "IND014"], [3])
+
+    def test_ind014_tooltip_and_phrases(self):
+        for i, phrase in enumerate(["The dot turns green when connected", "Colour-coded by zone",
+                                    "Offline devices use red icons", "Text in orange is a warning"]):
+            xml = f'<PluginConfig><Field id="f" type="textfield" tooltip="{phrase}"><Label>F:</Label></Field></PluginConfig>'
+            ctx = lint(make_bundle(self.tmp, files={"PluginConfig.xml": xml}, name=f"T{i}.indigoPlugin"))
+            self.assertIn("IND014", rules(ctx), phrase)
+        for i, phrase in enumerate(["Red Lamp", "Set the red level (0-255)", "Blue Iris server", "Green Button Data",
+                                    "Status Bar"]):
+            xml = f'<PluginConfig><Field id="f" type="textfield"><Label>{phrase}</Label></Field></PluginConfig>'
+            ctx = lint(make_bundle(self.tmp, files={"PluginConfig.xml": xml}, name=f"N{i}.indigoPlugin"))
+            self.assertNotIn("IND014", rules(ctx), phrase)
+
+    def test_ind014_html_text_but_not_script(self):
+        self.html_check('<html lang="en"><body><p>Faults are\nshown in red.</p></body></html>',
+                        '<html lang="en"><body><script>// shown in red</script><p>Faults: listed below.</p>'
+                        '</body></html>', "IND014")
+
+    def test_ind014_names_and_options_not_scanned(self):
+        xml = ('<Actions><Action id="a"><Name>Press red button</Name><CallbackMethod>x</CallbackMethod><ConfigUI>'
+               '<Field id="k" type="menu"><Label>Key:</Label>'
+               '<List><Option value="r">Red button</Option></List></Field></ConfigUI></Action></Actions>')
+        plugin = plugin_with("    def x(self, action):\n        pass\n")
+        self.assertEqual(rules(lint(make_bundle(self.tmp, plugin, {"Actions.xml": xml}))), [])
+
+    def test_ind015(self):
+        bad = plugin_with(
+            "    def validatePrefsConfigUi(self, valuesDict):\n"
+            "        errors = indigo.Dict()\n"
+            "        if not valuesDict['port']:\n"
+            "            errors['port'] = 'Required'\n"
+            "            return False, valuesDict, errors\n"
+            "        return True, valuesDict\n")
+        good = bad.replace("            return False", "            errors['showAlertText'] = 'Port is required.'\n"
+                                                     "            return False")
+        self.check(bad, good, "IND015")
+
+    def test_ind015_dict_literal_and_module_constant(self):
+        bad = plugin_with("    def validateDeviceConfigUi(self, valuesDict, typeId, devId):\n"
+                          "        return (False, valuesDict, {'port': 'Required'})\n")
+        self.assertIn("IND015", rules(lint(make_bundle(self.tmp, bad))))
+        good = "ALERT = 'showAlertText'\n" + plugin_with(
+            "    def validateDeviceConfigUi(self, valuesDict, typeId, devId):\n"
+            "        errors = {'port': 'Required', ALERT: 'Port is required.'}\n"
+            "        return (False, valuesDict, errors)\n")
+        self.assertNotIn("IND015", rules(lint(make_bundle(self.tmp, good, name="G.indigoPlugin"))))
+
+    def test_ind015_errors_from_helper_not_judged(self):
+        code = plugin_with(
+            "    def validateActionConfigUi(self, valuesDict, typeId, devId):\n"
+            "        ok, errors = self._check(valuesDict)\n"
+            "        return ok, valuesDict, errors\n"
+            "    def validateEventConfigUi(self, valuesDict, typeId, eventId):\n"
+            "        errors = self._errors(valuesDict)\n"
+            "        return False, valuesDict, errors\n"
+            "    def validatePrefsConfigUi(self, valuesDict):\n"
+            "        return False, valuesDict, self._errors(valuesDict)\n")
+        self.assertNotIn("IND015", rules(lint(make_bundle(self.tmp, code))))
+
+    def ind015(self, *body):
+        """Rules fired by a validatePrefsConfigUi with these body lines."""
+        n = self._n15 = getattr(self, "_n15", 0) + 1
+        code = plugin_with("    def validatePrefsConfigUi(self, valuesDict):\n"
+                           + "".join(f"        {line}\n" for line in body))
+        return rules(lint(make_bundle(self.tmp, code, name=f"V{n}.indigoPlugin")))
+
+    def test_ind015_dict_that_may_hold_a_key_the_lint_cannot_see(self):
+        new, ret = "errors = indigo.Dict()", "return False, valuesDict, errors"
+        for body in ((new, "self._check(valuesDict, errors)", ret),
+                     (new, "self._check(valuesDict, errors=errors)", ret),
+                     (new, "self._check((valuesDict, errors))", ret),
+                     (new, "errors.update(self._check(valuesDict))", ret),
+                     (new, "errors[self.ALERT] = 'x'", ret),
+                     (new, "for k, v in self._check(valuesDict):", "    errors[k] = v", ret),
+                     (new, "errors |= self._check(valuesDict)", ret),
+                     (new, "self.errors = errors", ret),
+                     (new, "other = errors or {}", ret),
+                     (new, "errors, n = self._check(valuesDict)", ret),
+                     ("errors = dict(base)", ret),
+                     ("errors = indigo.Dict(base)", ret),
+                     ("errors = dict(port='x', **base)", ret),
+                     ("errors = {'port': 'x', **base}", ret),
+                     ("errors = {ALERTS.key: 'x'}", ret),
+                     ("return False, valuesDict, {ALERTS.key: 'x'}",),
+                     ("return False, valuesDict, indigo.Dict(base)",)):
+            self.assertEqual(self.ind015(*body), [], body)
+
+    def test_ind015_reading_the_dict_is_still_judged(self):
+        new, ret = "errors = indigo.Dict()", "return False, valuesDict, errors"
+        for body in ((new, "errors['port'] = 'x'", "if len(errors) > 0:", "    " + ret),
+                     (new, "errors['port'] = 'x'", "if errors:", "    " + ret),
+                     (new, "if not errors:", "    return True, valuesDict", ret),
+                     (new, "if errors and valuesDict:", "    " + ret),
+                     (new, "if 'port' in errors:", "    " + ret),
+                     (new, "self.logger.error(f'{errors}')", ret),
+                     (new, "self.logger.error(errors['port'])", ret),
+                     (new, "for k in errors:", "    pass", ret),
+                     (new, "while errors:", "    " + ret),
+                     (new, "for k in ('host', 'port'):", "    errors[k] = 'x'", ret),
+                     ("errors: dict = {'port': 'x'}", ret),
+                     (new, "return (len(errors) == 0, valuesDict, errors)")):
+            self.assertEqual(self.ind015(*body), ["IND015"], body)
+
+    def test_ind015_returns_that_are_not_judged(self):
+        new = "errors = indigo.Dict()"
+        for body in ((new, "return True, valuesDict, errors"),
+                     (new, "return errors"),
+                     ("return False, valuesDict, ERRORS",),
+                     ("errors = other = indigo.Dict()", "other[ALERT] = 'x'", "return False, valuesDict, errors"),
+                     ("errors = self._errors()", "return False, valuesDict, errors"),
+                     ("return False, valuesDict, self._errors()",)):
+            self.assertEqual(self.ind015(*body), [], body)
+        self.assertEqual(self.ind015("if valuesDict:", "    return False, valuesDict, {'a': 'x'}",
+                                     "return False, valuesDict, {'b': 'x'}"), ["IND015"])  # once per method
+        other = plugin_with("    def check(self, valuesDict):\n        return False, valuesDict, {'a': 'x'}\n")
+        self.assertEqual(rules(lint(make_bundle(self.tmp, other))), [])
+
+    def test_ind016(self):
+        good = ('<html lang="en"><body><img src="a.png" alt=""><img src="b.png" alt="Graph">'
+                '<img src="c.png" aria-hidden="true"><img src="d.png" role="presentation">'
+                '<img src="e.png" aria-label="Graph"><img src="f.png" hidden></body></html>')
+        for tag in ('<img src="a.png">', '<area href="/x">', '<input type="image" src="a.png">'):
+            self.html_check(f'<html lang="en"><body>{tag}</body></html>', good, "IND016")
+
+    def test_ind017_buttons_and_links(self):
+        self.html_check('<html lang="en"><body><button onclick="f()"><svg></svg></button></body></html>',
+                        '<html lang="en"><body><button aria-label="Power"><svg></svg></button>'
+                        '<button>Turn off</button><a href="/x"><img src="i.png" alt="Settings"></a>'
+                        '<a href="/y">{{ device.name }}</a><a name="top"></a></body></html>', "IND017")
+        self.html_check('<html lang="en"><body><a href="/x"><img src="i.png" alt=""></a></body></html>',
+                        '<html lang="en"><body><a href="/x" title="Home"><img src="i.png" alt=""></a></body></html>',
+                        "IND017", rel="Resources/static/b.html")
+
+    def test_ind017_form_fields(self):
+        self.html_check('<html lang="en"><body><input type="text" name="port" placeholder="Port"></body></html>',
+                        '<html lang="en"><body><label for="p">Port</label><input id="p" type="text">'
+                        '<label>Host <input type="text"></label><input aria-label="Key">'
+                        '<input type="hidden" name="x"><input type="submit"><select title="Mode"></select>'
+                        '</body></html>', "IND017")
+        self.html_check('<html lang="en"><body><input type="button"></body></html>',
+                        '<html lang="en"><body><input type="button" value="Save"></body></html>',
+                        "IND017", rel="Resources/static/b.html")
+
+    def test_ind018(self):
+        self.html_check('<!DOCTYPE html><html><head><title>x</title></head></html>',
+                        '<!DOCTYPE html><html lang="en"><head><title>x</title></head></html>', "IND018")
+
+    def test_ind018_fragment_and_templated_lang(self):
+        self.html_check('<html class="{{ theme }}"><body>x</body></html>',
+                        '{% extends "base.html" %}{% block body %}<p>x</p>{% endblock %}'
+                        '<html lang="{{ lang }}"></html>', "IND018", rel="Resources/templates/t.html")
+
+    def test_ind019(self):
+        for i, content in enumerate(["width=device-width, user-scalable=no",
+                                     "width=device-width, maximum-scale=1.0", "user-scalable=0"]):
+            self.html_check(f'<html lang="en"><head><meta name="viewport" content="{content}"></head></html>',
+                            '<html lang="en"><head><meta name="viewport" '
+                            'content="width=device-width, initial-scale=1, maximum-scale=5"></head></html>',
+                            "IND019", rel=f"Resources/static/v{i}.html")
+
+    def test_ind020(self):
+        good = ('<html lang="en"><body><button onclick="toggle()">Lamp</button>'
+                '<div role="button" tabindex="0" onclick="toggle()">Lamp</div>'
+                '<a href="#" onclick="go()">Go</a></body></html>')
+        for el in ('<div class="tile" onclick="toggle()">Lamp</div>', '<a onclick="go()">Go</a>',
+                   '<img src="x.png" alt="Lamp" onclick="toggle()">',  # void: no end tag
+                   '<div role="button" onclick="f()">No tabindex</div>',
+                   '<div tabindex="0" onclick="f()">No role</div>',
+                   '<div onclick="f()">Never closed'):
+            self.html_check(f'<html lang="en"><body>{el}</body></html>', good, "IND020")
+
+    def test_ind020_focusable_child(self):
+        self.html_check('<ul><li onclick="go()">Pages</li></ul>',
+                        '<ul><li onclick="go()"><a href="/p">Pages</a></li></ul>', "IND020")
+
+    def test_ind020_child_with_the_same_tag(self):
+        # The inner </div> does not close the clickable one; the outer </div> does.
+        self.html_check('<div onclick="go()">\n<div>Title</div>\n</div>\n<button>Go</button>',
+                        '<div onclick="go()">\n<div>Title</div>\n<button>Go</button>\n</div>', "IND020")
+        self.html_check('<div onclick="go()"><div onclick="f()"><div>x</div><button>Go</button></div></div>'
+                        '<div onclick="g()">y</div>',
+                        '<div onclick="go()"><div onclick="f()"><div>x</div><button>Go</button></div></div>',
+                        "IND020")
+
+    def test_hidden_attribute(self):
+        self.html_check('<input type="file">', '<input type="file" hidden>', "IND017")
+        self.html_check('<button>\u21bb</button>', '<button hidden>\u21bb</button>', "IND017")
+
+    def test_html_details(self):
+        for body, rule in (('<img src="x"/>', "IND016"),
+                           ('<html></html><html></html>', "IND018"),  # reported once
+                           ('<label for="q">Host</label><input type="text" id="p">', "IND017"),
+                           ('<script>x()</script><p>Faults are shown in red</p>', "IND014"),
+                           ('<p>Faults are shown in red', "IND014"),
+                           ('<img src="x" alt="Lamp" onclick="f()"><button>Go</button>', "IND020"),
+                           ('<div onclick="f()"><div/></div><button>Go</button>', "IND020"),
+                           ('<div onclick="f()"><img src="x" alt=""></div><button>Go</button>', "IND020")):
+            self.assertEqual(rules(self.html_lint(body)), [rule], body)
+        for body in ('<html xml:lang="en"></html>',
+                     '<meta name="description" content="user-scalable=no">',
+                     '<p name="viewport" content="user-scalable=no"></p>',
+                     '<svg><use href="#icon"></use></svg>',
+                     '<button><b></b>Save</button>',
+                     '<button><svg aria-label="Power"></svg></button>',
+                     '<input type="button" aria-label="Save">',
+                     '<label>Port <b>number</b> <input type="text"></label>',
+                     '<div onclick="f()"><span>x</span><button>Go</button></div>',
+                     '<div onclick="f()"><span role="button" tabindex="0">x</span></div>'):
+            self.assertEqual(rules(self.html_lint(body)), [], body)
+
+    # Template syntax: judged unless it decides the attribute being checked.
+
+    def test_template_in_another_attribute_is_still_judged(self):
+        for body, rule in (('<img src="{{ url }}">', "IND016"),
+                           ('<div onclick="toggle({{ id }})">Lamp</div>', "IND020"),
+                           ('<input type="text" value="{{ v }}">', "IND017"),
+                           ('<input type="button" onclick="go({{ id }})">', "IND017"),
+                           ('<a href="{{ url }}"><svg></svg></a>', "IND017"),
+                           ('<html class="{{ theme }}"></html>', "IND018"),
+                           ('<meta name="viewport" content="width={{ w }}, user-scalable=no">', "IND019")):
+            ctx = self.html_lint(body)
+            self.assertEqual(rules(ctx), [rule], body)
+            self.assertFalse([s for s in ctx.skipped if "template" in s], body)
+
+    def test_template_that_supplies_the_attribute_is_clean(self):
+        for body in ('<img src="x" alt="{{ name }}">', '<html lang="{{ lang }}"></html>',
+                     '<input type="text" aria-label="{{ name }}">',
+                     '<label for="f{{ i }}">Port</label><input type="text" id="f{{ i }}">',
+                     '<img src="x" {{ attrs }} alt="Graph">'):
+            ctx = self.html_lint(body)
+            self.assertEqual(rules(ctx), [], body)
+            self.assertFalse([s for s in ctx.skipped if "template" in s], body)
+
+    def test_template_that_decides_the_answer_is_a_recorded_skip(self):
+        for body, rule in (('<img src="x" {{ attrs }}>', "IND016"),
+                           ('<img src="x" {% if a %}alt="y"{% endif %}>', "IND016"),
+                           ('<img src="x" role="{{ r }}">', "IND016"),
+                           ('<img src="x" aria-hidden="{{ h }}">', "IND016"),
+                           ('<input type="text" {{ attrs }}>', "IND017"),
+                           ('<input type="{{ t }}">', "IND017"),
+                           ('<input type="button" {{ attrs }}>', "IND017"),
+                           ('<input type="text" id="{{ id }}">', "IND017"),
+                           ('<label for="{{ id }}">Port</label><input type="text" id="p">', "IND017"),
+                           ('<label {{ attrs }}>Port</label><input type="text" id="p">', "IND017"),
+                           ('<button {{ attrs }}></button>', "IND017"),
+                           ('<button aria-hidden="{{ h }}"></button>', "IND017"),
+                           ('<button><svg {{ attrs }}></svg></button>', "IND017"),
+                           ('<html {{ attrs }}></html>', "IND018"),
+                           ('<meta name="viewport" content="{{ viewport }}">', "IND019"),
+                           ('<meta name="viewport" content="{% if k %}user-scalable=no{% endif %}">', "IND019"),
+                           ('<div onclick="f()" {{ attrs }}>x</div>', "IND020"),
+                           ('<div onclick="f()"><span {{ attrs }}>x</span></div>', "IND020"),
+                           ('<div onclick="f()">{% include "row.html" %}</div>', "IND020")):
+            ctx = self.html_lint("\n" + body)
+            self.assertEqual(rules(ctx), [], body)
+            self.assertIn(f"{rule} for Contents/Resources/templates/t.html line 2 (depends on template syntax)",
+                          ctx.skipped, body)
+
+    # Accessibility checks that could not run say so
+
+    def test_unparseable_xml_skips_dialog_rules(self):
+        ctx = lint(make_bundle(self.tmp, files={"PluginConfig.xml": "<PluginConfig><Field></PluginConfig>"}))
+        self.assertIn("IND012-IND014 for PluginConfig.xml (could not be parsed)", ctx.skipped)
+
+    def test_unreadable_html_skips_html_rules(self):
+        real = lp.read_text
+
+        def read_text(path):
+            if path.name == "t.html":
+                raise PermissionError("no")
+            return real(path)
+        with mock.patch.object(lp, "read_text", read_text):
+            ctx = self.html_lint('<img src="x">')
+        self.assertEqual(rules(ctx), [])
+        self.assertIn("IND014, IND016-IND020 for t.html (could not be read: PermissionError)", ctx.skipped)
+
+    def test_html_parser_exception_skips_html_rules(self):
+        with mock.patch.object(lp._A11yHtml, "feed", side_effect=AssertionError("boom")):
+            ctx = self.html_lint('<img src="x">')
+        self.assertEqual(rules(ctx), [])
+        self.assertIn("IND014, IND016-IND020 for t.html (AssertionError)", ctx.skipped)
+
+    def test_unparseable_python_skips_ind015(self):
+        ctx = lint(make_bundle(self.tmp, files={"helper.py": "def broken(:\n"}))
+        self.assertIn("IND001-IND004, IND008, IND015 for helper.py", ctx.skipped)
+
+    def test_unreadable_python_skips_ind015(self):
+        real = lp.read_text
+
+        def read_text(path):
+            if path.name == "helper.py":
+                raise PermissionError("no")
+            return real(path)
+        bundle = make_bundle(self.tmp, files={"helper.py": "X = 1\n"})
+        with mock.patch.object(lp, "read_text", read_text):
+            ctx = lint(bundle)
+        self.assertIn("IND001-IND004, IND008, IND015 for helper.py", ctx.skipped)
+
+    def test_ind017_symbol_only_button_names_the_symbol(self):
+        b, _ = self.html_check('<html lang="en"><body><button>\u2193</button></body></html>',
+                               '<html lang="en"><body><button aria-label="Lower cool setpoint">\u2193</button>'
+                               '</body></html>', "IND017")
+        self.assertIn('symbol(s) "\u2193"', [f.message for f in b.findings if f.rule == "IND017"][0])
+
+    def test_html_in_packages_is_ignored_and_suppression_works(self):
+        bundle = make_bundle(self.tmp)
+        pkg = bundle / "Contents" / "Packages" / "lib"
+        pkg.mkdir(parents=True)
+        (pkg / "index.html").write_text('<html><img src="x"></html>')
+        static = bundle / "Contents" / "Resources" / "static"
+        static.mkdir(parents=True)
+        (static / "p.html").write_text('<html lang="en">\n<img src="x"> <!-- indigo-lint: ignore[IND016] -->\n</html>')
+        self.assertEqual(rules(lint(bundle)), [])
+
+    def test_accessibility_rules_are_warnings(self):
+        for rid in ("IND012", "IND013", "IND014", "IND015", "IND016", "IND017", "IND018", "IND019", "IND020"):
+            self.assertEqual(lp.RULES[rid][0], "warning", rid)
+
     def test_ind001_severity_by_module(self):
         files = {"helper.py": "X = __file__\n"}
         ctx = lint(make_bundle(self.tmp, PLUGIN_OK, files))

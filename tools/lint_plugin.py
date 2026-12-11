@@ -26,11 +26,13 @@ import sys
 import warnings
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
+from html.parser import HTMLParser
 from pathlib import Path
 
 GOTCHAS = "docs/plugin-dev/gotchas.md"
 BEFORE = "docs/plugin-dev/before-you-edit.md"
 LIFECYCLE = "docs/plugin-dev/concepts/plugin-lifecycle.md"
+A11Y = "docs/plugin-dev/accessibility.md"
 
 # rule id -> (default severity, docs link, one-line title)
 # Anchors are GitHub slugs of the headings in the linked page; a test checks them.
@@ -53,9 +55,25 @@ RULES = {
     "IND011": ("error",
                f"{GOTCHAS}#requirementstxt-is-processed-once-and-can-be-skipped-without-a-message",
                "pip marker file in the bundle"),
+    # Accessibility. All are warnings: each is a likely barrier, read in context before reporting.
+    "IND012": ("warning", f"{A11Y}#a-control-with-no-label", "ConfigUI control with no label"),
+    "IND013": ("warning", f"{A11Y}#a-button-whose-title-is-only-a-symbol",
+               "ConfigUI button title has no words"),
+    "IND014": ("warning", f"{A11Y}#text-that-points-at-a-colour",
+               "text refers to a colour to convey meaning (dialog or HTML)"),
+    "IND015": ("warning", f"{A11Y}#validation-errors-shown-only-in-red",
+               "ConfigUI validation returns errors without showAlertText"),
+    "IND016": ("warning", f"{A11Y}#an-image-with-no-alt-attribute", "HTML image with no alt attribute"),
+    "IND017": ("warning", f"{A11Y}#a-control-or-link-with-no-name",
+               "HTML form control, button or link with no accessible name"),
+    "IND018": ("warning", f"{A11Y}#a-page-with-no-language", "HTML page with no lang attribute"),
+    "IND019": ("warning", f"{A11Y}#a-viewport-that-blocks-zoom", "HTML viewport blocks zoom"),
+    "IND020": ("warning", f"{A11Y}#a-click-handler-the-keyboard-cannot-reach",
+               "HTML onclick on an element the keyboard cannot reach"),
 }
 
 XML_FILES = ("Actions.xml", "MenuItems.xml", "Devices.xml", "Events.xml", "PluginConfig.xml")
+HTML_SUFFIXES = {".html", ".htm"}
 
 # Built-in state ids of native device types, from
 # reference/canonical/scripting/reference/device-subclasses/*.md ("Device States"
@@ -118,6 +136,7 @@ class BundleContext:
     skipped: list = field(default_factory=list)
     modules: list = field(default_factory=list)  # list[Module]
     xml: dict = field(default_factory=dict)  # file name -> (Path, root element or None)
+    html: list = field(default_factory=list)  # list[(Path, text)] of HTML files outside Contents/Packages
     base_ref: str | None = None
 
     def add(self, rule: str, path: Path | str, line: int, message: str, severity: str | None = None) -> None:
@@ -382,8 +401,103 @@ def rule_ind008_super_calls(ctx: BundleContext) -> None:
                     "without it the device's default start/stop handling is lost", severity="warning")
 
 
+VALIDATE_RE = re.compile(r"^validate\w*ConfigUi$")
+ALERT_KEY = "showAlertText"
+READ_ONLY_CALLS = {"len", "bool", "str", "repr", "list", "sorted", "any"}
+
+
+def _visible_dict(node: ast.AST) -> bool:
+    """A dict whose every key can be read in the source: a literal with constant keys, or an empty call."""
+    if isinstance(node, ast.Dict):
+        return all(isinstance(k, ast.Constant) for k in node.keys)  # a ** unpack has key None
+    return (isinstance(node, ast.Call) and dotted(node.func) in ("indigo.Dict", "dict")
+            and not node.args and not node.keywords)
+
+
+def _literal_loop_names(func: ast.AST) -> set:
+    """Names bound by `for x in <literal>`: their values, like any constant, are visible in func."""
+    names = set()
+    for node in ast.walk(func):
+        if isinstance(node, ast.For):
+            try:
+                ast.literal_eval(node.iter)
+            except (ValueError, TypeError, SyntaxError):
+                continue
+            names.update(n.id for n in ast.walk(node.target) if isinstance(n, ast.Name))
+    return names
+
+
+def _cannot_add_unseen_key(name: ast.Name, parents: dict, loop_names: set) -> bool:
+    """True when this use of the dict only reads it, or sets a key that can be read in the source."""
+    node, parent = name, parents.get(name)
+    while isinstance(parent, ast.BoolOp):
+        node, parent = parent, parents.get(parent)
+    if isinstance(parent, ast.Subscript):
+        key = parent.slice
+        return parent.value is node and (isinstance(key, ast.Constant)
+                                         or (isinstance(key, ast.Name) and key.id in loop_names))
+    if isinstance(parent, ast.Call):
+        return node in parent.args and dotted(parent.func) in READ_ONLY_CALLS
+    if isinstance(parent, (ast.If, ast.While, ast.IfExp)):
+        return parent.test is node
+    if isinstance(parent, ast.UnaryOp):
+        return isinstance(parent.op, ast.Not)
+    if isinstance(parent, ast.For):
+        return parent.iter is node
+    if isinstance(parent, ast.Tuple):
+        return isinstance(parents.get(parent), ast.Return)
+    return isinstance(parent, (ast.Compare, ast.FormattedValue, ast.Return))
+
+
+def _built_here(func: ast.AST, value: ast.AST) -> bool:
+    """True when every key of the returned errors dict is visible in func. One that comes from a
+    helper, or is handed to one, might carry showAlertText, so it is not judged."""
+    if not isinstance(value, ast.Name):
+        return _visible_dict(value)
+    parents = {child: node for node in ast.walk(func) for child in ast.iter_child_nodes(node)}
+    loop_names = _literal_loop_names(func)
+    sources = []
+    for node in ast.walk(func):
+        if not (isinstance(node, ast.Name) and node.id == value.id):
+            continue
+        parent = parents.get(node)
+        if isinstance(node.ctx, ast.Load):
+            if not _cannot_add_unseen_key(node, parents, loop_names):
+                return False
+        elif isinstance(parent, ast.AnnAssign) or (isinstance(parent, ast.Assign) and parent.targets == [node]):
+            if parent.value is not None:
+                sources.append(parent.value)
+        else:
+            return False  # unpacked, augmented or otherwise rebound: cannot tell
+    return bool(sources) and all(_visible_dict(source) for source in sources)
+
+
+def rule_ind015_validation_alert(ctx: BundleContext, mod: Module) -> None:
+    """A validate*ConfigUi method that returns an errors dict and never sets showAlertText.
+
+    Without it the only signals are a red field and a tooltip on hover (validation.md): colour,
+    plus text that a keyboard or VoiceOver user may never reach.
+    """
+    for func in ast.walk(mod.tree):
+        if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)) or not VALIDATE_RE.match(func.name):
+            continue
+        if any(isinstance(n, ast.Constant) and n.value == ALERT_KEY for n in ast.walk(func)):
+            continue
+        for ret in ast.walk(func):
+            if not (isinstance(ret, ast.Return) and isinstance(ret.value, ast.Tuple) and len(ret.value.elts) == 3):
+                continue
+            first, third = ret.value.elts[0], ret.value.elts[2]
+            if isinstance(first, ast.Constant) and first.value is True:
+                continue
+            if _built_here(func, third):
+                ctx.add("IND015", mod.path, ret.lineno,
+                        f"{func.name} returns validation errors without '{ALERT_KEY}'; Indigo then marks the "
+                        "field only by turning it red and adding a hover tooltip")
+                break
+
+
 MODULE_RULES = [rule_ind001_file_name, rule_ind002_time_sleep, rule_ind003_positional_args,
-                rule_ind004_dict_methods]
+                rule_ind004_dict_methods, rule_ind015_validation_alert]
 
 
 # --------------------------------------------------------------------------- XML + resolution rules
@@ -707,6 +821,286 @@ def rule_ind011_pip_markers(ctx: BundleContext) -> None:
                     "requirements install from ever running. Delete it")
 
 
+# --------------------------------------------------------------------------- accessibility
+
+WORD_RE = re.compile(r"\w")
+INPUT_FIELD_TYPES = {"textfield", "menu", "list", "checkbox", "colorpicker"}
+# Not Name or Option: those hold names of things, such as the "Red button" of a TV remote.
+XML_TEXT_TAGS = {"Label", "Description", "Title"}
+_COLOURS = r"(?:red|green|orange|yellow|blue|purple|pink|grey|gray|amber)"
+_COLOUR_NOUNS = (r"(?:fields?|items?|entries|rows?|text|dots?|icons?|indicators?|circles?|boxes|buttons?|"
+                 r"cells?|lines?|bars?|labels?|squares?|markers?|badges?|backgrounds?|borders?)")
+COLOUR_TEXT_RE = re.compile(
+    rf"\b(?:(?:shown|marked|highlighted|displayed|coloured|colored|written|appears?|printed|outlined)\s+in\s+{_COLOURS}"
+    rf"|{_COLOUR_NOUNS}\s+in\s+{_COLOURS}"
+    rf"|(?:turns?|turned|turning|goes|went|glows?|flashes)\s+{_COLOURS}"
+    rf"|{_COLOURS}\s+{_COLOUR_NOUNS}"
+    rf"|colou?r[- ]coded)\b", re.I)
+TEMPLATE_RE = re.compile(r"\{\{|\{%|<%|\$\{")
+# Template syntax that can emit elements, not just text.
+TEMPLATE_MARKUP_RE = re.compile(r"\{%-?\s*(?:include|block|call)\b|\{\{[^}]*(?:\(|\|\s*safe\b)|<%")
+
+
+def colour_phrases(text: str):
+    """COLOUR_TEXT_RE matches, except title-cased ones, which are usually names ("Green Button Data")."""
+    for m in COLOUR_TEXT_RE.finditer(text):
+        words = re.findall(r"[^\W\d_]+", m.group())
+        if len(words) > 1 and all(w[0].isupper() for w in words):
+            continue
+        yield m
+VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
+INTERACTIVE_TAGS = {"a", "button", "input", "select", "textarea", "summary", "details", "label", "option",
+                    "area", "iframe", "video", "audio"}
+
+
+def _child_text(el: ET.Element, tag: str) -> str:
+    child = el.find(tag)
+    return "".join(child.itertext()).strip() if child is not None else ""
+
+
+def _phrase_line(text: str, phrase: str, counts: dict) -> int:
+    """Line of the next unreported occurrence of phrase in text (1 when it cannot be found)."""
+    n = counts.get(phrase, 0)
+    counts[phrase] = n + 1
+    return find_line(text, re.escape(phrase), n)
+
+
+def rule_ind012_to_ind014_dialogs(ctx: BundleContext) -> None:
+    """ConfigUI: controls with no label (IND012), wordless button titles (IND013), colour-only text (IND014)."""
+    for name in XML_FILES:
+        entry = ctx.xml.get(name)
+        if entry is None:
+            continue
+        path, root = entry
+        if root is None:
+            ctx.skip(f"IND012-IND014 for {name} (could not be parsed)")
+            continue
+        text = read_text(path)
+        for index, el in enumerate(root.iter("Field")):
+            if (el.get("hidden") or "").strip().lower() in ("true", "yes"):
+                continue
+            ftype = (el.get("type") or "").strip().lower()
+            fid = el.get("id") or "?"
+            if ftype in INPUT_FIELD_TYPES and not WORD_RE.search(_child_text(el, "Label")):
+                if ftype == "checkbox" and WORD_RE.search(_child_text(el, "Description")):
+                    continue
+                ctx.add("IND012", path, find_line(text, r"<Field\b", index),
+                        f'{ftype} field "{fid}" has no Label text; the control has no visible name, and '
+                        "VoiceOver has nothing to announce for it")
+            elif ftype == "button" and not WORD_RE.search(_child_text(el, "Title")):
+                title = _child_text(el, "Title")
+                shown = f'"{title}"' if title else "empty"
+                ctx.add("IND013", path, find_line(text, r"<Field\b", index),
+                        f'button "{fid}" has a {shown} Title with no words; VoiceOver reads the symbol '
+                        "name or nothing")
+        counts: dict = {}
+        for el in root.iter():
+            sources = []
+            if el.tag in XML_TEXT_TAGS:
+                sources.append("".join(el.itertext()))
+            if el.get("tooltip"):
+                sources.append(el.get("tooltip"))
+            for src in sources:
+                for m in colour_phrases(src):
+                    ctx.add("IND014", path, _phrase_line(text, m.group(), counts),
+                            f'"{m.group()}": the meaning is carried by colour; say it in words too '
+                            "(colour-blind users cannot tell, VoiceOver does not announce colour)")
+
+
+class _A11yHtml(HTMLParser):
+    """Collects (rule, line, message) for IND014 and IND016-IND020 in one HTML file."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.found: list = []
+        self.label_for: set = set()
+        self.unlabelled: list = []  # (id, line, description, unsure) of controls named only by <label for>
+        self.label_depth = 0
+        self.skip_depth = 0  # inside <script> or <style>
+        self.open_named: list = []  # buttons and links whose content is their name
+        self.seen_html = False
+        self.open_clicks: list = []  # elements with onclick that are not focusable themselves
+        self.label_unknown = False  # some <label> has a target that only the template knows
+        self.unsure: dict = {}  # rule -> lines where template syntax decides the answer
+
+    def _click_finding(self, entry: dict) -> None:
+        if not entry["reachable"]:
+            tag = entry["tag"]
+            self._add("IND020", entry["line"], f"<{tag} onclick> cannot be reached or used from the keyboard; "
+                                               "use a <button>, or add role, tabindex=\"0\" and a key handler",
+                      entry["unsure"])
+
+    def _add(self, rule: str, line: int, message: str, unsure: bool = False) -> None:
+        """Record a finding; or, when template syntax may supply what looks missing, that it is unsure."""
+        if unsure:
+            self.unsure.setdefault(rule, []).append(line)
+        else:
+            self.found.append((rule, line, message))
+
+    def handle_startendtag(self, tag, attrs):
+        self._start(tag, attrs, closed=True)
+
+    def handle_starttag(self, tag, attrs):
+        self._start(tag, attrs, closed=False)
+
+    def _start(self, tag, attrs, closed):
+        line = self.getpos()[0]
+        a = {k.lower(): (v or "") for k, v in attrs}
+        # Template syntax outside an attribute's value (<img {{ attrs }}>) could add any attribute.
+        # Inside a value it only matters to the checks that read that value.
+        any_attr = any(re.search(r"[{}%]", k) for k in a)
+
+        def templated(*names):
+            return any(TEMPLATE_RE.search(a.get(n, "")) for n in names)
+
+        hidden = a.get("aria-hidden", "").strip().lower() == "true" or "hidden" in a
+        named_attr = any(a.get(k, "").strip() for k in ("aria-label", "aria-labelledby", "title"))
+        role = a.get("role", "").strip().lower()
+
+        if tag in ("script", "style"):
+            if not closed:
+                self.skip_depth += 1
+            return
+        if tag == "html" and not self.seen_html:
+            self.seen_html = True
+            if not a.get("lang", "").strip() and not a.get("xml:lang", "").strip():
+                self._add("IND018", line, "<html> has no lang attribute; screen readers may read the page "
+                                          "with the wrong voice and pronunciation", any_attr)
+        if tag == "meta" and a.get("name", "").strip().lower() == "viewport":
+            content = a.get("content", "").lower().replace(" ", "")
+            m = re.search(r"maximum-scale=([\d.]+)", content)
+            blocked = re.search(r"user-scalable=(no|0)\b", content) or (m and _as_float(m.group(1)) < 2)
+            logic = re.search(r"\{%|<%", content)  # an {% if %} may choose between values
+            if templated("content") and (logic or not blocked):
+                self._add("IND019", line, "", unsure=True)
+            elif blocked:
+                self._add("IND019", line, f'viewport "{a.get("content", "")}" stops users zooming the page; '
+                                          "remove user-scalable=no and any maximum-scale below 2")
+        if tag == "label":
+            if any_attr or templated("for"):
+                self.label_unknown = True
+            if a.get("for", "").strip():
+                self.label_for.add(a["for"].strip())
+            if not closed:
+                self.label_depth += 1
+
+        is_image = tag in ("img", "area") or (tag == "input" and a.get("type", "").strip().lower() == "image")
+        if is_image and "alt" not in a and not (hidden or named_attr or role in ("presentation", "none")):
+            self._add("IND016", line, f"<{tag}> has no alt attribute; use alt=\"\" if it is decorative, "
+                                      "otherwise describe what it shows",
+                      any_attr or templated("aria-hidden", "role"))
+        if (tag == "img" and a.get("alt", "").strip()) or named_attr:
+            for entry in self.open_named:
+                entry["named"] = True
+        if any_attr:  # this element may name the button it is in, or be focusable
+            for entry in self.open_named + self.open_clicks:
+                entry["unsure"] = True
+
+        if tag in ("input", "select", "textarea") and not hidden:
+            itype = a.get("type", "text").strip().lower() if tag == "input" else ""
+            unsure = any_attr or templated("aria-hidden", "type")
+            desc = f'<input type="{itype}">' if tag == "input" else f"<{tag}>"
+            if itype in ("hidden", "submit", "reset", "image"):
+                pass
+            elif itype == "button":
+                if not (a.get("value", "").strip() or named_attr):
+                    self._add("IND017", line, f"{desc} has no value or aria-label, so it has no name", unsure)
+            elif not named_attr and self.label_depth == 0:
+                self.unlabelled.append((a.get("id", "").strip(), line, desc, unsure))
+
+        is_link = tag == "a" and "href" in a
+        if (tag == "button" or is_link) and not closed and not hidden:
+            self.open_named.append({"tag": tag, "line": line, "named": named_attr, "text": [],
+                                    "unsure": any_attr or templated("aria-hidden")})
+
+        native = tag in INTERACTIVE_TAGS and not (tag == "a" and "href" not in a)
+        if native or "tabindex" in a:
+            # A focusable child (a link inside a clickable row) gives keyboard users a way in.
+            for entry in self.open_clicks:
+                entry["reachable"] = True
+        opens = not closed and tag not in VOID_TAGS
+        if opens:
+            for entry in self.open_clicks:
+                entry["depth"] += entry["tag"] == tag
+        if "onclick" in a and not native and not (role and "tabindex" in a):
+            entry = {"tag": tag, "line": line, "reachable": False, "depth": 1, "unsure": any_attr}
+            if opens:
+                self.open_clicks.append(entry)
+            else:
+                self._click_finding(entry)
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style"):
+            self.skip_depth = max(0, self.skip_depth - 1)
+            return
+        if tag == "label":
+            self.label_depth = max(0, self.label_depth - 1)
+        for i in range(len(self.open_clicks) - 1, -1, -1):
+            if self.open_clicks[i]["tag"] == tag:
+                self.open_clicks[i]["depth"] -= 1
+                if not self.open_clicks[i]["depth"]:
+                    self._click_finding(self.open_clicks.pop(i))
+        for i in range(len(self.open_named) - 1, -1, -1):
+            if self.open_named[i]["tag"] == tag:
+                entry = self.open_named.pop(i)
+                if not entry["named"] and not WORD_RE.search("".join(entry["text"])):
+                    kind = "button" if tag == "button" else "link"
+                    text = " ".join("".join(entry["text"]).split())
+                    what = f'only the symbol(s) "{text}"' if text else "no text"
+                    self._add("IND017", entry["line"], f"<{tag}> has {what}, and no alt text or aria-label; "
+                                                       f"a screen reader cannot say what the {kind} does",
+                              entry["unsure"])
+                break
+
+    def handle_data(self, data):
+        if self.skip_depth:
+            return
+        for entry in self.open_named:
+            entry["text"].append(data)
+        if TEMPLATE_MARKUP_RE.search(data):
+            for entry in self.open_clicks:  # the template may put a link or button in here
+                entry["unsure"] = True
+        line = self.getpos()[0]
+        for m in colour_phrases(data):
+            self._add("IND014", line + data.count("\n", 0, m.start()),
+                      f'"{m.group()}": the meaning is carried by colour; say it in words too')
+
+    def finish(self) -> list:
+        self.close()
+        for entry in self.open_clicks:  # never closed
+            self._click_finding(entry)
+        for cid, line, desc, unsure in self.unlabelled:
+            if not (cid and cid in self.label_for):
+                self._add("IND017", line, f"{desc} has no <label>, aria-label or title; a placeholder is "
+                                          "not a label",
+                          unsure or bool(cid and (self.label_unknown or TEMPLATE_RE.search(cid))))
+        return self.found
+
+
+def _as_float(text: str) -> float:
+    try:
+        return float(text)
+    except ValueError:
+        return 10.0
+
+
+def rule_ind014_to_ind020_html(ctx: BundleContext) -> None:
+    """HTML pages and templates shipped in the bundle (outside Contents/Packages)."""
+    for path, text in ctx.html:
+        parser = _A11yHtml()
+        try:
+            parser.feed(text)
+            found = parser.finish()
+        except Exception as exc:  # html.parser is lenient; anything else is reported, not raised
+            ctx.skip(f"IND014, IND016-IND020 for {path.name} ({exc.__class__.__name__})")
+            continue
+        for rule, line, message in found:
+            ctx.add(rule, path, line, message)
+        for rule, lines in sorted(parser.unsure.items()):
+            shown = ", ".join(str(n) for n in sorted(set(lines)))
+            ctx.skip(f"{rule} for {path.relative_to(ctx.bundle).as_posix()} line {shown} (depends on template syntax)")
+
+
 # --------------------------------------------------------------------------- IND010 (git)
 
 class GitError(Exception):
@@ -817,7 +1211,7 @@ def rule_ind010_version_bump(ctx: BundleContext) -> None:
 
 BUNDLE_RULES = [rule_ind005_xml_callbacks, rule_ind006_undeclared_states, rule_ind007_state_refresh,
                 rule_ind008_super_calls, rule_ind009_menuitem_id, rule_ind010_version_bump,
-                rule_ind011_pip_markers]
+                rule_ind011_pip_markers, rule_ind012_to_ind014_dialogs, rule_ind014_to_ind020_html]
 
 
 # --------------------------------------------------------------------------- driver
@@ -873,7 +1267,7 @@ def iter_files(root: Path, ctx: BundleContext):
 
 def load_bundle(bundle: Path, base_ref: str | None) -> BundleContext:
     ctx = BundleContext(bundle, bundle / "Contents" / "Server Plugin", base_ref=base_ref)
-    py_rules = "IND001-IND004, IND008"
+    py_rules = "IND001-IND004, IND008, IND015"
     if ctx.server_dir.is_dir():
         for path in sorted(iter_files(ctx.server_dir, ctx)):
             if path.suffix != ".py" or "__pycache__" in path.parts:
@@ -882,7 +1276,7 @@ def load_bundle(bundle: Path, base_ref: str | None) -> BundleContext:
                 text = read_text(path)
             except OSError as exc:
                 ctx.add("IND000", path, 1, f"Python file could not be read: {exc.__class__.__name__}")
-                ctx.skip(f"IND001-IND004, IND008 for {path.name}")
+                ctx.skip(f"{py_rules} for {path.name}")
                 ctx.modules.append(Module(path, "", None))
                 continue
             try:
@@ -910,6 +1304,16 @@ def load_bundle(bundle: Path, base_ref: str | None) -> BundleContext:
                     ctx.add("IND000", path, 1, f"XML could not be read: {exc.__class__.__name__}: {exc}")
                     root = None
                 ctx.xml[name] = (path, root)
+    contents = bundle / "Contents"
+    if contents.is_dir():
+        for path in sorted(iter_files(contents, ctx)):
+            rel = path.relative_to(contents).parts
+            if path.suffix.lower() not in HTML_SUFFIXES or rel[0] == "Packages" or ".git" in rel:
+                continue
+            try:
+                ctx.html.append((path, read_text(path)))
+            except OSError as exc:
+                ctx.skip(f"IND014, IND016-IND020 for {path.name} (could not be read: {exc.__class__.__name__})")
     plist = bundle / "Contents" / "Info.plist"
     if plist.is_file():
         try:
